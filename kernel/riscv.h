@@ -312,6 +312,15 @@ r_sp()
   return x;
 }
 
+//returns the s0 register(frame pointer)
+static inline uint64
+r_fp()
+{
+  uint64 x;
+  asm volatile("mv %0, s0" : "=r" (x) );
+  return x;
+}
+
 // read and write tp, the thread pointer, which xv6 uses to hold
 // this core's hartid (core number), the index into cpus[].
 static inline uint64
@@ -378,3 +387,17 @@ typedef uint64 *pagetable_t; // 512 PTEs
 // Sv39, to avoid having to sign-extend virtual addresses
 // that have the high bit set.
 #define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
+
+
+#define MAX_SHARED_PAGES 64
+#ifndef __ASSEMBLER__
+
+struct shared_page{
+  struct inode *ip;
+  int offset;
+  uint64 pa;
+  int ref_count;
+};
+
+
+#endif

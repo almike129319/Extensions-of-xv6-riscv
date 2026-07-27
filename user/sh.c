@@ -169,9 +169,10 @@ main(void)
       if(chdir(cmd+3) < 0)
         fprintf(2, "cannot cd %s\n", cmd+3);
     } else {
-      if(fork1() == 0)
+      if(fork1() == 0){
         runcmd(parsecmd(cmd));
-      wait(0);
+      }
+        wait(0);
     }
   }
   exit(0);

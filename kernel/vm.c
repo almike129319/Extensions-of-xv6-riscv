@@ -6,7 +6,16 @@
 #include "defs.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "fcntl.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+
+extern struct{
+  struct spinlock lock;
+  struct shared_page pages[MAX_SHARED_PAGES];
+}shared_registry;
+
 
 /*
  * the kernel's page table.
@@ -147,6 +156,8 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
   uint64 a, last;
   pte_t *pte;
+  // struct proc *p = myproc();
+  // printf("inmappages\n");
 
   if((va % PGSIZE) != 0)
     panic("mappages: va not aligned");
@@ -162,6 +173,7 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   for(;;){
     if((pte = walk(pagetable, a, 1)) == 0)
       return -1;
+    
     if(*pte & PTE_V)
       panic("mappages: remap");
     *pte = PA2PTE(pa) | perm | PTE_V;
@@ -310,12 +322,28 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     flags = PTE_FLAGS(*pte);
     if((mem = kalloc()) == 0)
       goto err;
+    
+    // printf("i: %ld, pa: %ld\n",i,pa);
+
+    struct proc *p = myproc();
+    for(int j = 0;j<MAX_VMA;j++){
+      struct vma curr_vma = p->vmas[j];
+      if(curr_vma.used && (uint64)curr_vma.startva <= i 
+        && i < (uint64)(curr_vma.startva)+curr_vma.len
+        &&(curr_vma.flags & MAP_SHARED)){
+          goto skip_copy;
+      }
+    }
+
     memmove(mem, (char*)pa, PGSIZE);
+    // printf("copied pa to mem\n");
     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
       kfree(mem);
       goto err;
     }
+    skip_copy:;
   }
+  // printf("uvmcopy success\n");
   return 0;
 
  err:

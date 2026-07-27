@@ -133,9 +133,28 @@ printf(char *fmt, ...)
   return 0;
 }
 
+void backtrace(void){
+  
+  uint64 fp = r_fp();
+  uint64 kernel_stack_base = PGROUNDDOWN(fp);
+
+  while(fp != 0 && PGROUNDDOWN(fp) == kernel_stack_base){
+
+    if(fp-16 < kernel_stack_base) break;
+
+    uint64 ra = *(uint64 *)(fp - 8);
+    uint64 prev_fp = *(uint64 *)(fp - 16);
+
+    printf("0x%lx\n",ra);
+    fp = prev_fp;
+  }
+
+}
+
 void
 panic(char *s)
 {
+  backtrace();
   panicking = 1;
   printf("panic: ");
   printf("%s\n", s);

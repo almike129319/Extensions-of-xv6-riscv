@@ -26,6 +26,7 @@ int flags2perm(int flags)
 int
 kexec(char *path, char **argv)
 {
+  // printf("into kexec\n");
   char *s, *last;
   int i, off;
   uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase;

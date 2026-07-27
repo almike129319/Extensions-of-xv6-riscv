@@ -5,6 +5,15 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+
+extern struct{
+  struct spinlock lock;
+  struct shared_page pages[MAX_SHARED_PAGES];
+}shared_registry;
 
 struct cpu cpus[NCPU];
 
@@ -124,7 +133,6 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -212,6 +220,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+
   uvmfree(pagetable, sz);
 }
 
@@ -264,7 +273,7 @@ kfork(void)
   if((np = allocproc()) == 0){
     return -1;
   }
-
+  // printf("allocated pid %d,parent pid %d, parent size %ld\n",np->pid,p->pid,p->sz);
   // Copy user memory from parent to child.
   if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
     freeproc(np);
@@ -284,6 +293,14 @@ kfork(void)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+
+  for(i=0;i< MAX_VMA;i++){
+    np->vmas[i] = p->vmas[i];
+    if(p->vmas[i].used){
+      filedup(p->vmas[i].f);
+    }
+  }
+
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -327,6 +344,50 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // printf("kexit: pid %d exiting, freeing vmas\n",p->pid);
+
+  for(int i = 0;i<MAX_VMA;i++){
+    
+    if(p->vmas[i].used){
+
+      p->vmas[i].used = 0;
+      struct vma v = p->vmas[i];
+      uint64 va = (uint64)v.startva;
+
+      for(int j = 0;j<PGROUNDUP(v.len);j+=PGSIZE){
+        pte_t * pte = walk(p->pagetable,va + j,0);
+        if(pte == 0)
+          continue;
+
+        uint64 pa = PTE2PA(*pte);
+        // printf("kexit: freeing vma page pa : %ld\n",pa);
+        uvmunmap(p->pagetable,va + j,1,0);
+        
+        if(v.flags & MAP_SHARED){
+          //decrement ref count in shared registry
+          acquire(&shared_registry.lock);
+          for(int k = 0;k<MAX_SHARED_PAGES;k++){
+            if(shared_registry.pages[k].ref_count > 0 &&
+              shared_registry.pages[k].pa == pa){
+              shared_registry.pages[k].ref_count--;
+              if(shared_registry.pages[k].ref_count== 0){
+
+                  kfree((void*)shared_registry.pages[k].pa);
+                  // printf("kexit: freed shared page pa : %ld\n",shared_registry.pages[k].pa);
+                  shared_registry.pages[k].ip = 0;
+                  shared_registry.pages[k].offset = 0;
+                  shared_registry.pages[k].pa = 0;
+              }
+              break;
+            }
+          }
+          release(&shared_registry.lock);
+        }
+      }
+      fileclose(p->vmas[i].f);
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

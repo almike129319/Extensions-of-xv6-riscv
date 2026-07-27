@@ -5,6 +5,15 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+
+extern struct{
+  struct spinlock lock;
+  struct shared_page pages[MAX_SHARED_PAGES];
+}shared_registry;
 
 struct cpu cpus[NCPU];
 
@@ -124,7 +133,6 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -212,21 +220,9 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+
   uvmfree(pagetable, sz);
 }
-
-// a user program that calls exec("/init")
-// assembled from ../user/initcode.S
-// od -t xC ../user/initcode
-uchar initcode[] = {
-  0x17, 0x05, 0x00, 0x00, 0x13, 0x05, 0x45, 0x02,
-  0x97, 0x05, 0x00, 0x00, 0x93, 0x85, 0x35, 0x02,
-  0x93, 0x08, 0x70, 0x00, 0x73, 0x00, 0x00, 0x00,
-  0x93, 0x08, 0x20, 0x00, 0x73, 0x00, 0x00, 0x00,
-  0xef, 0xf0, 0x9f, 0xff, 0x2f, 0x69, 0x6e, 0x69,
-  0x74, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00
-};
 
 // Set up first user process.
 void
@@ -237,16 +233,6 @@ userinit(void)
   p = allocproc();
   initproc = p;
   
-  // allocate one user page and copy initcode's instructions
-  // and data into it.
-  uvmfirst(p->pagetable, initcode, sizeof(initcode));
-  p->sz = PGSIZE;
-
-  // prepare for the very first "return" from kernel to user.
-  p->trapframe->epc = 0;      // user program counter
-  p->trapframe->sp = PGSIZE;  // user stack pointer
-
-  safestrcpy(p->name, "initcode", sizeof(p->name));
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
@@ -254,7 +240,7 @@ userinit(void)
   release(&p->lock);
 }
 
-// Grow or shrink user memory by n bytes.
+// Shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
 int
 growproc(int n)
@@ -277,7 +263,7 @@ growproc(int n)
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
-fork(void)
+kfork(void)
 {
   int i, pid;
   struct proc *np;
@@ -287,7 +273,7 @@ fork(void)
   if((np = allocproc()) == 0){
     return -1;
   }
-
+  // printf("allocated pid %d,parent pid %d, parent size %ld\n",np->pid,p->pid,p->sz);
   // Copy user memory from parent to child.
   if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
     freeproc(np);
@@ -307,6 +293,14 @@ fork(void)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+
+  for(i=0;i< MAX_VMA;i++){
+    np->vmas[i] = p->vmas[i];
+    if(p->vmas[i].used){
+      filedup(p->vmas[i].f);
+    }
+  }
+
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -344,12 +338,56 @@ reparent(struct proc *p)
 // An exited process remains in the zombie state
 // until its parent calls wait().
 void
-exit(int status)
+kexit(int status)
 {
   struct proc *p = myproc();
 
   if(p == initproc)
     panic("init exiting");
+
+  // printf("kexit: pid %d exiting, freeing vmas\n",p->pid);
+
+  for(int i = 0;i<MAX_VMA;i++){
+    
+    if(p->vmas[i].used){
+
+      p->vmas[i].used = 0;
+      struct vma v = p->vmas[i];
+      uint64 va = (uint64)v.startva;
+
+      for(int j = 0;j<PGROUNDUP(v.len);j+=PGSIZE){
+        pte_t * pte = walk(p->pagetable,va + j,0);
+        if(pte == 0)
+          continue;
+
+        uint64 pa = PTE2PA(*pte);
+        // printf("kexit: freeing vma page pa : %ld\n",pa);
+        uvmunmap(p->pagetable,va + j,1,0);
+        
+        if(v.flags & MAP_SHARED){
+          //decrement ref count in shared registry
+          acquire(&shared_registry.lock);
+          for(int k = 0;k<MAX_SHARED_PAGES;k++){
+            if(shared_registry.pages[k].ref_count > 0 &&
+              shared_registry.pages[k].pa == pa){
+              shared_registry.pages[k].ref_count--;
+              if(shared_registry.pages[k].ref_count== 0){
+
+                  kfree((void*)shared_registry.pages[k].pa);
+                  // printf("kexit: freed shared page pa : %ld\n",shared_registry.pages[k].pa);
+                  shared_registry.pages[k].ip = 0;
+                  shared_registry.pages[k].offset = 0;
+                  shared_registry.pages[k].pa = 0;
+              }
+              break;
+            }
+          }
+          release(&shared_registry.lock);
+        }
+      }
+      fileclose(p->vmas[i].f);
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
@@ -388,7 +426,7 @@ exit(int status)
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
 int
-wait(uint64 addr)
+kwait(uint64 addr)
 {
   struct proc *pp;
   int havekids, pid;
@@ -451,9 +489,13 @@ scheduler(void)
   for(;;){
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
-    // processes are waiting.
+    // processes are waiting. Then turn them back off
+    // to avoid a possible race between an interrupt
+    // and wfi.
     intr_on();
+    intr_off();
 
+    int found = 0;
     for(p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if(p->state == RUNNABLE) {
@@ -466,8 +508,13 @@ scheduler(void)
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
+        found = 1;
       }
       release(&p->lock);
+    }
+    if(found == 0) {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
     }
   }
 }
@@ -490,7 +537,7 @@ sched(void)
   if(mycpu()->noff != 1)
     panic("sched locks");
   if(p->state == RUNNING)
-    panic("sched running");
+    panic("sched RUNNING");
   if(intr_get())
     panic("sched interruptible");
 
@@ -515,10 +562,12 @@ yield(void)
 void
 forkret(void)
 {
+  extern char userret[];
   static int first = 1;
+  struct proc *p = myproc();
 
   // Still holding p->lock from scheduler.
-  release(&myproc()->lock);
+  release(&p->lock);
 
   if (first) {
     // File system initialization must be run in the context of a
@@ -529,13 +578,24 @@ forkret(void)
     first = 0;
     // ensure other cores see first=0.
     __sync_synchronize();
+
+    // We can invoke kexec() now that file system is initialized.
+    // Put the return value (argc) of kexec into a0.
+    p->trapframe->a0 = kexec("/init", (char *[]){ "/init", 0 });
+    if (p->trapframe->a0 == -1) {
+      panic("exec");
+    }
   }
 
-  usertrapret();
+  // return to user space, mimicing usertrap()'s return.
+  prepare_return();
+  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
+  ((void (*)(uint64))trampoline_userret)(satp);
 }
 
-// Atomically release lock and sleep on chan.
-// Reacquires lock when awakened.
+// Sleep on channel chan, releasing condition lock lk.
+// Re-acquires lk when awakened.
 void
 sleep(void *chan, struct spinlock *lk)
 {
@@ -565,8 +625,8 @@ sleep(void *chan, struct spinlock *lk)
   acquire(lk);
 }
 
-// Wake up all processes sleeping on chan.
-// Must be called without any p->lock.
+// Wake up all processes sleeping on channel chan.
+// Caller should hold the condition lock.
 void
 wakeup(void *chan)
 {
@@ -587,7 +647,7 @@ wakeup(void *chan)
 // The victim won't exit until it tries to return
 // to user space (see usertrap() in trap.c).
 int
-kill(int pid)
+kkill(int pid)
 {
   struct proc *p;
 

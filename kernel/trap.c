@@ -3,13 +3,23 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
-#include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
+#include "proc.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+
+
+struct{
+  struct spinlock lock;
+  struct shared_page pages[MAX_SHARED_PAGES];
+}shared_registry;
 
 struct spinlock tickslock;
 uint ticks;
 
-extern char trampoline[], uservec[], userret[];
+extern char trampoline[], uservec[];
 
 // in kernelvec.S, calls kerneltrap().
 void kernelvec();
@@ -20,6 +30,8 @@ void
 trapinit(void)
 {
   initlock(&tickslock, "time");
+  initlock(&shared_registry.lock, "shared_pages");
+  memset(shared_registry.pages, 0, sizeof(shared_registry.pages));
 }
 
 // set up to take exceptions and traps while in the kernel.
@@ -31,9 +43,10 @@ trapinithart(void)
 
 //
 // handle an interrupt, exception, or system call from user space.
-// called from trampoline.S
+// called from, and returns to, trampoline.S
+// return value is user satp for trampoline.S to switch to.
 //
-void
+uint64
 usertrap(void)
 {
   int which_dev = 0;
@@ -43,7 +56,7 @@ usertrap(void)
 
   // send interrupts and exceptions to kerneltrap(),
   // since we're now in the kernel.
-  w_stvec((uint64)kernelvec);
+  w_stvec((uint64)kernelvec);  //DOC: kernelvec
 
   struct proc *p = myproc();
   
@@ -54,7 +67,7 @@ usertrap(void)
     // system call
 
     if(killed(p))
-      exit(-1);
+      kexit(-1);
 
     // sepc points to the ecall instruction,
     // but we want to return to the next instruction.
@@ -68,67 +81,153 @@ usertrap(void)
   } else if((which_dev = devintr()) != 0){
     // ok
   }
-  else if(r_scause() == 15){
-
+  else if(r_scause() == 15 || r_scause() == 13 || r_scause() == 12){
     uint64 va = PGROUNDDOWN(r_stval());
 
-    struct proc * p = myproc();
-  
-    if(va >= MAXVA) 
-      goto err;
+    if(va >= MAXVA)
+      goto err1;
 
-    pte_t * pte = walk(p->pagetable, va,0);
+    if(killed(p))
+      kexit(-1);
 
-    if(pte == 0 || !(*pte & PTE_V) || !(*pte & PTE_U) || !(*pte&PTE_COW)) 
-      goto err;
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_U) && (*pte & PTE_COW)){
+      uint64 pa = PTE2PA(*pte);
+      uint64 flags = PTE_FLAGS(*pte);
+      char *mem;
 
-    uint64 pa = PTE2PA(*pte);
-    uint64 flags = PTE_FLAGS(*pte);
-    char * mem;
+      flags = (flags & ~PTE_COW) | PTE_W;
+      if((mem = kalloc()) == 0)
+        goto err1;
 
-    flags = (flags & ~PTE_COW) | PTE_W;
-    
-    if((mem = kalloc()) == 0)
-      goto err;
-    
-    memmove(mem, (char*)pa, PGSIZE);
+      memmove(mem, (char *)pa, PGSIZE);
+      uvmunmap(p->pagetable, PGROUNDDOWN(va), 1, 0);
+      if(mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem, flags) != 0){
+        kfree(mem);
+        goto err1;
+      }
+      kfree((void *)pa);
+    } else {
+      int i;
+      struct vma *vmas = p->vmas;
+      for(i = 0; i < MAX_VMA; i++){
+        if(vmas[i].used && (uint64)vmas[i].startva <= va &&
+           va < (uint64)(vmas[i].startva) + vmas[i].len)
+          break;
+      }
+      if(i == MAX_VMA)
+        goto err1;
 
-    uvmunmap(p->pagetable, PGROUNDDOWN(va), 1, 0);
+      struct vma curr_vma = vmas[i];
 
-    if(mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem,flags) != 0) {
-      kfree(mem);
-      goto err;
+      if(r_scause() == 15 && !(curr_vma.prot & PROT_WRITE))
+        goto err1;
+
+      uint64 perm = PTE_U;
+      if(curr_vma.prot & PROT_READ)
+        perm |= PTE_R;
+      if(curr_vma.prot & PROT_WRITE)
+        perm |= PTE_W;
+
+      void *pa;
+
+      if(curr_vma.flags & MAP_PRIVATE){
+        if((pa = kalloc()) == 0)
+          goto err1;
+        memset(pa, 0, PGSIZE);
+        struct file *f = curr_vma.f;
+        int n = 0;
+        if(curr_vma.f){
+          int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
+          n = PGSIZE;
+          if(n > vmas[i].len - curr_offset)
+            n = vmas[i].len - curr_offset;
+          readi(f->ip, 0, (uint64)pa, curr_offset, n);
+        }
+      } else {
+        struct shared_page *page = 0;
+        int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
+        acquire(&shared_registry.lock);
+        for(int j = 0; j < MAX_SHARED_PAGES; j++){
+          if(shared_registry.pages[j].ref_count > 0 &&
+             shared_registry.pages[j].ip == curr_vma.f->ip &&
+             shared_registry.pages[j].offset == curr_offset){
+            page = &shared_registry.pages[j];
+            page->ref_count++;
+            break;
+          }
+        }
+        release(&shared_registry.lock);
+        if(page){
+          pa = (void *)page->pa;
+        } else {
+          if((pa = kalloc()) == 0)
+            goto err1;
+          memset(pa, 0, PGSIZE);
+          struct file *f = curr_vma.f;
+          int n = 0;
+          if(curr_vma.f){
+            int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
+            n = PGSIZE;
+            if(n > vmas[i].len - curr_offset)
+              n = vmas[i].len - curr_offset;
+            ilock(f->ip);
+            readi(f->ip, 0, (uint64)pa, curr_offset, n);
+            iunlock(f->ip);
+          }
+          acquire(&shared_registry.lock);
+          for(int j = 0; j < MAX_SHARED_PAGES; j++){
+            if(shared_registry.pages[j].ref_count == 0){
+              shared_registry.pages[j].ip = curr_vma.f->ip;
+              shared_registry.pages[j].offset = curr_offset;
+              shared_registry.pages[j].pa = (uint64)pa;
+              shared_registry.pages[j].ref_count = 1;
+              break;
+            }
+          }
+          release(&shared_registry.lock);
+        }
+      }
+
+      if(mappages(p->pagetable, va, PGSIZE, (uint64)pa, perm) < 0){
+        kfree(pa);
+        goto err1;
+      }
     }
-    kfree((void *)pa);
-  }  
-  else {
-    err:
-    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+  } else {
+    err1:
+    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
   }
-
+  // ret:
   if(killed(p))
-    exit(-1);
+    kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
     yield();
 
-  usertrapret();
+  prepare_return();
+
+  // the user page table to switch to, for trampoline.S
+  uint64 satp = MAKE_SATP(p->pagetable);
+
+  // return to trampoline.S; satp value in a0.
+  return satp;
 }
 
 //
-// return to user space
+// set up trapframe and control registers for a return to user space
 //
 void
-usertrapret(void)
+prepare_return(void)
 {
   struct proc *p = myproc();
 
   // we're about to switch the destination of traps from
-  // kerneltrap() to usertrap(), so turn off interrupts until
-  // we're back in user space, where usertrap() is correct.
+  // kerneltrap() to usertrap(). because a trap from kernel
+  // code to usertrap would be a disaster, turn off interrupts.
   intr_off();
 
   // send syscalls, interrupts, and exceptions to uservec in trampoline.S
@@ -153,15 +252,6 @@ usertrapret(void)
 
   // set S Exception Program Counter to the saved user pc.
   w_sepc(p->trapframe->epc);
-
-  // tell trampoline.S the user page table to switch to.
-  uint64 satp = MAKE_SATP(p->pagetable);
-
-  // jump to userret in trampoline.S at the top of memory, which 
-  // switches to the user page table, restores user registers,
-  // and switches to user mode with sret.
-  uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
-  ((void (*)(uint64))trampoline_userret)(satp);
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
@@ -180,13 +270,14 @@ kerneltrap()
     panic("kerneltrap: interrupts enabled");
 
   if((which_dev = devintr()) == 0){
-    printf("scause %p\n", scause);
-    printf("sepc=%p stval=%p\n", r_sepc(), r_stval());
+    // interrupt or trap from an unknown source
+    printf("scause=0x%lx sepc=0x%lx stval=0x%lx\n", scause, r_sepc(), r_stval());
+    backtrace();
     panic("kerneltrap");
   }
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2 && myproc() != 0 && myproc()->state == RUNNING)
+  if(which_dev == 2 && myproc() != 0)
     yield();
 
   // the yield() may have caused some traps to occur,
@@ -198,10 +289,17 @@ kerneltrap()
 void
 clockintr()
 {
-  acquire(&tickslock);
-  ticks++;
-  wakeup(&ticks);
-  release(&tickslock);
+  if(cpuid() == 0){
+    acquire(&tickslock);
+    ticks++;
+    wakeup(&ticks);
+    release(&tickslock);
+  }
+
+  // ask for the next timer interrupt. this also clears
+  // the interrupt request. 1000000 is about a tenth
+  // of a second.
+  w_stimecmp(r_time() + 1000000);
 }
 
 // check if it's an external interrupt or software interrupt,
@@ -214,8 +312,7 @@ devintr()
 {
   uint64 scause = r_scause();
 
-  if((scause & 0x8000000000000000L) &&
-     (scause & 0xff) == 9){
+  if(scause == 0x8000000000000009L){
     // this is a supervisor external interrupt, via PLIC.
 
     // irq indicates which device interrupted.
@@ -236,18 +333,9 @@ devintr()
       plic_complete(irq);
 
     return 1;
-  } else if(scause == 0x8000000000000001L){
-    // software interrupt from a machine-mode timer interrupt,
-    // forwarded by timervec in kernelvec.S.
-
-    if(cpuid() == 0){
-      clockintr();
-    }
-    
-    // acknowledge the software interrupt by clearing
-    // the SSIP bit in sip.
-    w_sip(r_sip() & ~2);
-
+  } else if(scause == 0x8000000000000005L){
+    // timer interrupt.
+    clockintr();
     return 2;
   } else {
     return 0;

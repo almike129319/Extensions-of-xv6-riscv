@@ -144,6 +144,8 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_mmaptest\
 	$U/_mmapsharedtest\
+	$U/_cowtest\
+	$U/_hello\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

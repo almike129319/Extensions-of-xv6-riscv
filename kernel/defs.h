@@ -60,7 +60,7 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
-
+void            incr_ref(uint64); // increment reference count of page at physical address pa
 // log.c
 void            initlog(int, struct superblock*);
 void            log_write(struct buf*);

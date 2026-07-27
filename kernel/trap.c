@@ -82,117 +82,119 @@ usertrap(void)
     // ok
   }
   else if(r_scause() == 15 || r_scause() == 13 || r_scause() == 12){
+    uint64 va = PGROUNDDOWN(r_stval());
 
-    //  printf("entering page fault,pid = %d\n",p->pid);
+    if(va >= MAXVA)
+      goto err1;
 
-     uint64 va = PGROUNDDOWN(r_stval());
-
-     if(va >= MAXVA)  
-        goto err1;
-     if(killed(p))
+    if(killed(p))
       kexit(-1);
-    struct proc * p = myproc();
-    int i;
-    struct vma *vmas = p->vmas;
-    for( i= 0;i<MAX_VMA;i++){
-      if(vmas[i].used && (uint64)vmas[i].startva <= va && va < (uint64)(vmas[i].startva)+vmas[i].len)
-        break;
-    }
-    if(i == 16){
-      goto err1;
-    }
-    struct vma curr_vma = vmas[i];
 
-    if (r_scause() == 15 && !(curr_vma.prot & PROT_WRITE)) {
-      goto err1;
-    }
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_U) && (*pte & PTE_COW)){
+      uint64 pa = PTE2PA(*pte);
+      uint64 flags = PTE_FLAGS(*pte);
+      char *mem;
 
-    uint64 perm = PTE_U;
-    if(curr_vma.prot & PROT_READ)
-        perm |= PTE_R;
-    if(curr_vma.prot & PROT_WRITE)
-        perm |= PTE_W;
-    
-    void *pa;
+      flags = (flags & ~PTE_COW) | PTE_W;
+      if((mem = kalloc()) == 0)
+        goto err1;
 
-    if(curr_vma.flags & MAP_PRIVATE){
-      if((pa = kalloc()) == 0){
+      memmove(mem, (char *)pa, PGSIZE);
+      uvmunmap(p->pagetable, PGROUNDDOWN(va), 1, 0);
+      if(mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem, flags) != 0){
+        kfree(mem);
         goto err1;
       }
-      // printf("allocated new private page pa : %ld\n",(uint64)pa);
-      memset(pa, 0, PGSIZE);
-      // printf("map_private setted pa to 0\n");
-      struct file * f = curr_vma.f;
-      int n = 0;
-      if(curr_vma.f){
-        int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
-        n = PGSIZE;
-        if(n > vmas[i].len - curr_offset)
-            n = vmas[i].len - curr_offset;
-        readi(f->ip, 0, (uint64)pa,curr_offset,n); 
-      }
-    }
-    else{
-      //MAP_SHARED
-      struct shared_page *page = 0;
-      int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
-      acquire(&shared_registry.lock);
-      for(int j = 0;j<MAX_SHARED_PAGES;j++){
-        if(shared_registry.pages[j].ref_count > 0 &&
-          shared_registry.pages[j].ip == curr_vma.f->ip && 
-          shared_registry.pages[j].offset == curr_offset){
-          page = &shared_registry.pages[j];
-          page->ref_count++;
+      kfree((void *)pa);
+    } else {
+      int i;
+      struct vma *vmas = p->vmas;
+      for(i = 0; i < MAX_VMA; i++){
+        if(vmas[i].used && (uint64)vmas[i].startva <= va &&
+           va < (uint64)(vmas[i].startva) + vmas[i].len)
           break;
-        }
       }
-      release(&shared_registry.lock);
-      if(page){
-        pa = (void*)page->pa;
-        // printf("found shared page for pa : %ld,ref count: %d\n",(uint64)pa,page->ref_count);
-      }
-      else{
-        if((pa = kalloc()) == 0){
+      if(i == MAX_VMA)
+        goto err1;
+
+      struct vma curr_vma = vmas[i];
+
+      if(r_scause() == 15 && !(curr_vma.prot & PROT_WRITE))
+        goto err1;
+
+      uint64 perm = PTE_U;
+      if(curr_vma.prot & PROT_READ)
+        perm |= PTE_R;
+      if(curr_vma.prot & PROT_WRITE)
+        perm |= PTE_W;
+
+      void *pa;
+
+      if(curr_vma.flags & MAP_PRIVATE){
+        if((pa = kalloc()) == 0)
           goto err1;
-        }
-        // printf("allocated new shared page pa : %ld\n",(uint64)pa);
         memset(pa, 0, PGSIZE);
-        // printf("map_shared setted pa to 0\n");
-        struct file * f = curr_vma.f;
+        struct file *f = curr_vma.f;
         int n = 0;
         if(curr_vma.f){
-          
-
           int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
           n = PGSIZE;
           if(n > vmas[i].len - curr_offset)
-              n = vmas[i].len - curr_offset;
-          ilock(f->ip);
-          readi(f->ip, 0, (uint64)pa,curr_offset,n);
-          iunlock(f->ip);
+            n = vmas[i].len - curr_offset;
+          readi(f->ip, 0, (uint64)pa, curr_offset, n);
         }
+      } else {
+        struct shared_page *page = 0;
+        int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
         acquire(&shared_registry.lock);
-        for(int j = 0;j<MAX_SHARED_PAGES;j++){
-          if(shared_registry.pages[j].ref_count == 0){
-            shared_registry.pages[j].ip = curr_vma.f->ip;
-            shared_registry.pages[j].offset = curr_offset;
-            shared_registry.pages[j].pa = (uint64)pa;
-            shared_registry.pages[j].ref_count = 1;
+        for(int j = 0; j < MAX_SHARED_PAGES; j++){
+          if(shared_registry.pages[j].ref_count > 0 &&
+             shared_registry.pages[j].ip == curr_vma.f->ip &&
+             shared_registry.pages[j].offset == curr_offset){
+            page = &shared_registry.pages[j];
+            page->ref_count++;
             break;
           }
         }
         release(&shared_registry.lock);
+        if(page){
+          pa = (void *)page->pa;
+        } else {
+          if((pa = kalloc()) == 0)
+            goto err1;
+          memset(pa, 0, PGSIZE);
+          struct file *f = curr_vma.f;
+          int n = 0;
+          if(curr_vma.f){
+            int curr_offset = vmas[i].offset + (va - (uint64)curr_vma.startva_initial);
+            n = PGSIZE;
+            if(n > vmas[i].len - curr_offset)
+              n = vmas[i].len - curr_offset;
+            ilock(f->ip);
+            readi(f->ip, 0, (uint64)pa, curr_offset, n);
+            iunlock(f->ip);
+          }
+          acquire(&shared_registry.lock);
+          for(int j = 0; j < MAX_SHARED_PAGES; j++){
+            if(shared_registry.pages[j].ref_count == 0){
+              shared_registry.pages[j].ip = curr_vma.f->ip;
+              shared_registry.pages[j].offset = curr_offset;
+              shared_registry.pages[j].pa = (uint64)pa;
+              shared_registry.pages[j].ref_count = 1;
+              break;
+            }
+          }
+          release(&shared_registry.lock);
+        }
       }
-    }
-    // printf("mapping pa %ld \n",(uint64)pa);
-    if(mappages(p->pagetable, va, PGSIZE, (uint64)pa, perm) < 0){
+
+      if(mappages(p->pagetable, va, PGSIZE, (uint64)pa, perm) < 0){
         kfree(pa);
         goto err1;
+      }
     }
-    // vmas[i].curr_len += n;
-    
-  } 
-  else {
+  } else {
     err1:
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());

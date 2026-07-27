@@ -67,7 +67,42 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else {
+  }
+  else if(r_scause() == 15){
+
+    uint64 va = PGROUNDDOWN(r_stval());
+
+    struct proc * p = myproc();
+  
+    if(va >= MAXVA) 
+      goto err;
+
+    pte_t * pte = walk(p->pagetable, va,0);
+
+    if(pte == 0 || !(*pte & PTE_V) || !(*pte & PTE_U) || !(*pte&PTE_COW)) 
+      goto err;
+
+    uint64 pa = PTE2PA(*pte);
+    uint64 flags = PTE_FLAGS(*pte);
+    char * mem;
+
+    flags = (flags & ~PTE_COW) | PTE_W;
+    
+    if((mem = kalloc()) == 0)
+      goto err;
+    
+    memmove(mem, (char*)pa, PGSIZE);
+
+    uvmunmap(p->pagetable, PGROUNDDOWN(va), 1, 0);
+
+    if(mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem,flags) != 0) {
+      kfree(mem);
+      goto err;
+    }
+    kfree((void *)pa);
+  }  
+  else {
+    err:
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
     setkilled(p);
